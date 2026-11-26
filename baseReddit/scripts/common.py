@@ -35,6 +35,7 @@ OUT_DIR = BASE / "links"
 
 RAW_OCC = OUT_DIR / "01_occurrences_raw.jsonl"      # saída da etapa 1
 EXTRACT_ERRORS = OUT_DIR / "01_extract_errors.jsonl"
+LANG_SUBS = OUT_DIR / "01_idioma_subreddits.csv"    # idioma decidido para cada subreddit
 LINKS = OUT_DIR / "02_links.jsonl"                  # links únicos (normalizados)
 OCC = OUT_DIR / "02_occurrences.jsonl"              # ocorrências -> url_id
 REJECTED = OUT_DIR / "02_rejected.jsonl"            # URLs que não deu para normalizar
