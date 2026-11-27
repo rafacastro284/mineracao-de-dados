@@ -24,9 +24,13 @@ Uso:
     python3 script2_coletar_metadados_youtube.py --limite 20        # teste rápido
     python3 script2_coletar_metadados_youtube.py --workers 8 --prob-min 0.9
     python3 script2_coletar_metadados_youtube.py --refazer-erros    # tenta de novo os que falharam
+    export YOUTUBE_API_KEY="sua-chave"
+    python3 script2_coletar_metadados_youtube.py --api-falhas       # recupera pela API oficial
+                                                                     # os que o yt-dlp não leu
 """
 import argparse
 import json
+import os
 import re
 import sys
 import threading
@@ -122,6 +126,7 @@ def coletar(video, tentativas=3):
     return {
         **base,
         "status": "ok",
+        "fonte_coleta": "yt-dlp",
         "titulo": titulo,
         "descricao": descricao,
         "idioma": idioma,
@@ -146,7 +151,8 @@ COLUNAS_EXCEL = [
     ("canal", "canal", 26), ("duracao_s", "duração (s)", 11), ("visualizacoes", "visualizações", 14),
     ("data_publicacao", "publicado em", 12), ("ocorrencias_reddit", "citações Reddit", 14),
     ("subreddits", "subreddits", 40), ("categorias", "categorias", 20), ("tags", "tags", 40),
-    ("status", "status", 12), ("erro", "erro", 50),
+    ("status", "status", 12), ("fonte_coleta", "fonte coleta", 12), ("erro", "erro", 50),
+    ("erro_ytdlp", "erro yt-dlp", 50),
 ]
 # Caracteres de controle que o Excel não aceita dentro de uma célula
 _ILEGAIS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
@@ -205,6 +211,70 @@ def exportar_excel(path: Path, abas: dict, por_idioma: Counter):
     wb.save(path)
 
 
+API_URL = "https://www.googleapis.com/youtube/v3/videos"
+_DUR_RE = re.compile(r"P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?")
+
+
+def _duracao_iso(d):
+    """'PT1H2M3S' -> 3723 segundos."""
+    m = _DUR_RE.fullmatch(d or "")
+    if not m:
+        return None
+    dias, h, mi, s = (int(x or 0) for x in m.groups())
+    return dias * 86400 + h * 3600 + mi * 60 + s
+
+
+def recuperar_com_api(feitos: dict, ids_entrada: set, chave: str):
+    """Reconsulta pela YouTube Data API v3 os vídeos que o yt-dlp não conseguiu ler
+    (restrição de idade, bloqueio de país, só membros...). A API devolve os
+    metadados sem precisar reproduzir o vídeo. Custo: 1 unidade a cada 50 vídeos.
+    Vídeos apagados/privados continuam sem retorno. Altera `feitos` no lugar."""
+    import requests
+
+    falhas = [k for k, r in feitos.items()
+              if k in ids_entrada and r["status"] in ("indisponivel", "erro")]
+    print(f"\nAPI: reconsultando {len(falhas)} vídeos que falharam no yt-dlp "
+          f"(~{-(-len(falhas) // 50)} unidades de cota)", file=sys.stderr)
+    recuperados = 0
+    for i in range(0, len(falhas), 50):
+        lote = falhas[i:i + 50]
+        resp = requests.get(API_URL, timeout=30, params={
+            "part": "snippet,contentDetails,statistics", "id": ",".join(lote),
+            "maxResults": 50, "key": chave})
+        if resp.status_code != 200:  # não imprime a URL (ela contém a chave)
+            try:
+                motivo = resp.json()["error"]["message"]
+            except Exception:
+                motivo = resp.text[:200]
+            sys.exit(f"Erro da API (HTTP {resp.status_code}): {motivo}")
+        for item in resp.json().get("items", []):
+            sn, cd, st = item["snippet"], item.get("contentDetails", {}), item.get("statistics", {})
+            antigo = feitos[item["id"]]
+            idioma, prob, fonte = detectar_idioma(sn.get("title", ""), sn.get("description", ""))
+            feitos[item["id"]] = {
+                **{k: antigo.get(k) for k in ("video_id", "url", "ocorrencias_reddit", "subreddits")},
+                "status": "ok",
+                "fonte_coleta": "api",
+                "erro_ytdlp": antigo.get("erro"),  # guarda por que o yt-dlp falhou
+                "titulo": sn.get("title", ""),
+                "descricao": sn.get("description", ""),
+                "idioma": idioma, "idioma_prob": prob, "idioma_fonte": fonte,
+                "idioma_youtube": sn.get("defaultAudioLanguage") or sn.get("defaultLanguage"),
+                "canal": sn.get("channelTitle"),
+                "canal_id": sn.get("channelId"),
+                "duracao_s": _duracao_iso(cd.get("duration")),
+                "visualizacoes": int(st["viewCount"]) if "viewCount" in st else None,
+                "data_publicacao": (sn.get("publishedAt") or "")[:10].replace("-", "") or None,
+                "categorias": [f"categoryId={sn['categoryId']}"] if sn.get("categoryId") else None,
+                "tags": sn.get("tags"),
+                "restricao_idade": cd.get("contentRating", {}).get("ytRating") == "ytAgeRestricted",
+            }
+            recuperados += 1
+    print(f"API: {recuperados} recuperados, {len(falhas) - recuperados} sem retorno "
+          f"(apagados/privados)", file=sys.stderr)
+    return recuperados
+
+
 def ler_jsonl(path: Path):
     if not path.exists():
         return []
@@ -222,6 +292,8 @@ def main():
     ap.add_argument("--prob-min", type=float, default=0.8, help="probabilidade mínima do langdetect (padrão 0.8)")
     ap.add_argument("--refazer-erros", action="store_true", help="tenta de novo os vídeos com status 'erro'")
     ap.add_argument("--sem-excel", action="store_true", help="não gera o metadados_youtube.xlsx")
+    ap.add_argument("--api-falhas", action="store_true",
+                    help="reconsulta pela YouTube Data API os vídeos que falharam (requer YOUTUBE_API_KEY)")
     args = ap.parse_args()
 
     videos = json.loads(args.entrada.read_text(encoding="utf-8"))
@@ -260,8 +332,20 @@ def main():
             pool.shutdown(wait=False, cancel_futures=True)
             sys.exit(1)
 
-    # Resumo e filtro de idioma (só sobre os vídeos da entrada atual)
     ids = {v["video_id"] for v in videos}
+
+    if args.api_falhas:
+        chave = os.environ.get("YOUTUBE_API_KEY")
+        if not chave:
+            sys.exit("Defina a chave antes: export YOUTUBE_API_KEY=\"sua-chave\"")
+        if recuperar_com_api(feitos, ids, chave):
+            tmp = meta_path.with_suffix(".tmp")  # regrava o jsonl de forma segura
+            with tmp.open("w", encoding="utf-8") as f:
+                for r in feitos.values():
+                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            tmp.replace(meta_path)
+
+    # Resumo e filtro de idioma (só sobre os vídeos da entrada atual)
     resultados = [r for k, r in feitos.items() if k in ids]
     ok = [r for r in resultados if r["status"] == "ok"]
     selecionados = [r for r in ok if r["idioma"] == args.idioma and r["idioma_prob"] >= args.prob_min]
